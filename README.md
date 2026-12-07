@@ -49,6 +49,12 @@ pnpm tauri dev
 
 Use `pnpm dev` for a browser preview with sample data. Use `revo-panel --help` to see the desktop binary's diagnostics.
 
+Use `revo-panel --background` (or `--autostart`) for tray-first login startup. Existing KDE `app-RevoPanel@autostart.service` launches are also recognized. The UI is created on demand; if no tray host is available, a window opens automatically. Hidden and minimized windows stop display sampling and release their WebView after 30 seconds. Hardware discovery, cooler reconnection, receipts, and enabled turbo policies stay in Rust; reopening refreshes immediately without restarting helpers or resending settings.
+
+On the first UI opening after upgrade, legacy hardware preferences migrate from localStorage to `hardware-preferences-v1.json` in the application configuration directory. Until that migration, a first tray-only startup does not assume preferences or restore lighting/turbo controls. Chassis settings are displayed from the last confirmed command and never replayed when rebuilding a window. Existing language, appearance, and legacy storage remain available. Only a real quit drains operations and stops helpers, restoring turbo settings.
+
+Run `pnpm test` and `cargo test --manifest-path src-tauri/Cargo.toml --locked` for lifecycle unit tests. For an isolated GUI check, run `pnpm build`, build with `cargo build --manifest-path src-tauri/Cargo.toml --features custom-protocol,session-test --locked`, then run `python3 tests/lifecycle.py src-tauri/target/debug/revo-panel`. This uses an isolated D-Bus session and temporary configuration on the current X11/XWayland display, measures process-tree PSS/SwapPss, and operates only its own windows. The opt-in test binary disables real hardware, system settings, and pkexec; never use it for daily operation or packaging. Real Bluetooth, authorization cancellation, and long-running behavior need separate validation.
+
 ## Releases and AUR
 
 The [Linux packaging workflow](.github/workflows/package-linux.yml) builds x86_64 AppImage, Debian, and Arch packages. A version tag such as `v0.1.2` publishes them to GitHub Releases. Stable releases can also update the AUR package when the repository has the `AUR_SSH_PRIVATE_KEY` secret and the associated AUR account is verified. To retry an AUR publication, run the workflow on the default branch with `aur_release_tag` set to an existing release tag.

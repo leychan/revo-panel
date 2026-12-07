@@ -1,4 +1,6 @@
-import { bridge } from "./bridge";
+import { bridge, native } from "./bridge";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { message } from "./i18n";
 import type { Localized } from "./i18n";
 import type { Catalog, ChassisProbe, CoolerDevice, Effect, HardwareEvent, LightReading, Reply, Request, Service, Telemetry, TurboStatus } from "./types";
@@ -117,7 +119,7 @@ export interface TurboState {
 
 type State = { catalog: Catalog | null; lighting: Lighting; cooler: Cooler; turbo: TurboState };
 
-export class HardwareController {
+class PreviewHardwareController {
   private listeners = new Set<() => void>();
   private listening: Promise<void> | null = null;
   private cancelListener?: () => void;
@@ -518,3 +520,67 @@ export class HardwareController {
     this.cancelListener?.();
   }
 }
+
+interface SessionSnapshot { revision: number; state: State }
+
+class SessionController {
+  private state = new PreviewHardwareController().getSnapshot();
+  private revision = -1;
+  private listeners = new Set<() => void>();
+  private listening: Promise<void> | null = null;
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+  getSnapshot = () => this.state;
+
+  private receive = (snapshot: SessionSnapshot) => {
+    if (snapshot.revision <= this.revision) return;
+    this.revision = snapshot.revision;
+    this.state = snapshot.state;
+    this.listeners.forEach((listener) => listener());
+  };
+
+  start() {
+    if (this.listening) return;
+    this.listening = (async () => {
+      // 先订阅，再取得一致快照；重建页面不会启动助手或重发设置。
+      await listen<SessionSnapshot>("session-state", ({ payload }) => this.receive(payload));
+      let preferences = null;
+      try {
+        // 存储不可读时保持“尚未迁移”，不能把未知偏好当成 false 永久覆盖。
+        localStorage.getItem(turboPreferenceKey);
+        preferences = { turbo: savedTurboPolicy(), chassis: savedChassisSettings() };
+      } catch { /* Rust 会返回可见错误，下次打开仍能迁移。 */ }
+      this.receive(await invoke<SessionSnapshot>("session_attach", { preferences }));
+    })().catch((error: unknown) => {
+      this.state = { ...this.state,
+        lighting: { ...this.state.lighting, feedback: String(error) },
+        turbo: { ...this.state.turbo, feedback: String(error) } };
+      this.listeners.forEach((listener) => listener());
+    });
+  }
+
+  private command(action: string, args = {}) {
+    this.start();
+    return this.listening!.then(() => invoke<void>("session_action", { intent: { action, ...args } })).catch(console.error);
+  }
+
+  // 原生页面只发送用户动作；发现、重连、去抖及回执在 Rust 会话继续运行。
+  discoverControls(_telemetry: Telemetry) {}
+  setTurboPolicy = (enabled: boolean) => this.command("set_turbo_policy", { enabled });
+  connectLighting = () => this.command("connect_lighting");
+  readLighting = () => this.command("read_lighting");
+  setKeyboard = (changes: Partial<Effect>) => this.command("set_keyboard", { changes });
+  setChassis = (zone: string, changes: Partial<Effect>) => this.command("set_chassis", { zone, changes });
+  selectCooler = (path: string) => this.command("select_cooler", { path });
+  findCooler = (scan = false) => this.command("find_cooler", { scan });
+  toggleCooler = () => this.command("toggle_cooler");
+  setPump = (mode: string, duty: number) => this.command("set_pump", { mode, duty });
+  setFan = (duty: number) => this.command("set_fan", { duty });
+  setCoolerLight = (zone: string, changes: { mode?: string; color?: string }) => this.command("set_cooler_light", { zone, changes });
+}
+
+export type HardwareController = PreviewHardwareController | SessionController;
+export const HardwareController = native ? SessionController : PreviewHardwareController;

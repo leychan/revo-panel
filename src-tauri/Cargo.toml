@@ -1,10 +1,12 @@
 [package]
 name = "revo-panel"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
+# 隔离验证构建只使用模拟助手，禁止调用真实硬件或 pkexec。
+session-test = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

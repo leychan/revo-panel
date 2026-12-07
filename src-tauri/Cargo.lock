@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "revo-panel"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "dbus",
  "gio",

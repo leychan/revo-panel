@@ -13,6 +13,7 @@ import { I18nProvider, useI18n } from "./i18n";
 import { cpuSensor, Overview, Sensors } from "./overview";
 import type { Page } from "./overview";
 import { SystemPage } from "./system-page";
+import { DisplaySampler } from "./sampling";
 import type { Telemetry } from "./types";
 import { Status } from "./ui";
 import type { Sample } from "./ui";
@@ -46,15 +47,9 @@ function App() {
   useEffect(() => {
     hardware.start();
     let stopped = false;
-    let reading = false;
     let previous: Telemetry["cpu_times"] = null;
     let previousPlugged: boolean | undefined;
-    async function poll() {
-      if (reading || stopped) return;
-      reading = true;
-      try {
-        const result = await bridge.telemetry();
-        if (stopped) return;
+    const sampler = new DisplaySampler(bridge.telemetry, (result) => {
         const now = Date.now();
         const current = result.cpu_times;
         if (previous && current && current[0] > previous[0]) {
@@ -81,31 +76,39 @@ function App() {
         setTelemetry(result);
         setError("");
         hardware.discoverControls(result);
-      } catch (failure) {
-        if (!stopped) {
-          setDischargeSamples([]);
-          setError(String(failure));
-        }
-      } finally {
-        reading = false;
-      }
-    }
-    void poll();
-    const timer = window.setInterval(() => void poll(), 2000);
-    return () => { stopped = true; window.clearInterval(timer); };
-  }, []);
-
-  useEffect(() => {
-    if (!native) return;
-    let closing = false;
-    const unlisten = listen("desktop-exit", async () => {
-      if (closing) return;
-      closing = true;
-      await Promise.allSettled([hardware.close(), bridge.finishSystem()]);
-      await invoke("finish_exit");
+    }, (failure) => {
+      setDischargeSamples([]);
+      setError(String(failure));
+    }, () => {
+      // 隐藏前的差分和迟到结果不属于新一轮展示；显示后立即建立 CPU 基线。
+      previous = null;
+      previousPlugged = undefined;
+      setLoad(null);
     });
-    void unlisten.then(() => invoke("desktop_ready")).catch(console.error);
-    return () => { void unlisten.then((stop) => stop()).catch(console.error); };
+    let displayRevision = -1;
+    const receive = ({ revision, active }: { revision: number; active: boolean }) => {
+      if (revision <= displayRevision) return;
+      displayRevision = revision;
+      if (!stopped) sampler.setActive(active);
+    };
+    const unlisten = native
+      ? listen<{ revision: number; active: boolean }>("display-active", ({ payload }) => receive(payload))
+        .then(async (cancel) => {
+          try { receive(await invoke("display_active")); return cancel; }
+          catch (error) { cancel(); throw error; }
+        })
+      : Promise.resolve(() => {});
+    const browserVisibility = () => sampler.setActive(!document.hidden);
+    if (!native) {
+      document.addEventListener("visibilitychange", browserVisibility);
+      browserVisibility();
+    }
+    return () => {
+      stopped = true;
+      sampler.dispose();
+      document.removeEventListener("visibilitychange", browserVisibility);
+      void unlisten.then((cancel) => cancel()).catch(console.error);
+    };
   }, []);
 
   function navigate(next: Page) {

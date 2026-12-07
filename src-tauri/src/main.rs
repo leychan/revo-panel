@@ -4,6 +4,9 @@ mod cooler;
 mod desktop;
 mod lighting;
 mod linux;
+mod session;
+#[cfg(feature = "session-test")]
+mod session_test;
 mod system;
 mod telemetry;
 mod turbo;
@@ -17,12 +20,12 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
 };
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::{AppHandle, Manager, RunEvent, State};
 
 const PKEXEC: &str = "/usr/bin/pkexec";
 const RESTART_REQUIRED: &str = "RevoPanel 的程序文件已被替换。请从托盘退出后重新打开。";
@@ -72,9 +75,10 @@ struct AuthorizedControls {
 impl AuthorizedControls {
     fn start(&mut self, service: Service) -> Result<(), String> {
         let input = self.process.stdin.as_mut().ok_or("硬件助手正在退出")?;
-        if !self.services.contains(&service) {
-            self.services.push(service);
+        if self.services.contains(&service) {
+            return Ok(());
         }
+        self.services.push(service);
         if self.ready {
             start_control(input, service)?;
         }
@@ -90,6 +94,19 @@ struct Hardware {
     authorized: ControlWorker,
     closing: AtomicBool,
     system: Arc<Mutex<()>>,
+    system_pending: Arc<AtomicUsize>,
+}
+
+struct SystemOperation {
+    pending: Arc<AtomicUsize>,
+    app: AppHandle,
+}
+
+impl Drop for SystemOperation {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+        session::wake(&self.app);
+    }
 }
 
 impl Hardware {
@@ -120,9 +137,16 @@ impl Hardware {
 
 #[tauri::command]
 async fn telemetry() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(telemetry::snapshot)
+    tauri::async_runtime::spawn_blocking(session_telemetry)
         .await
         .map_err(|error| error.to_string())
+}
+
+fn session_telemetry() -> Value {
+    #[cfg(feature = "session-test")]
+    return session_test::telemetry();
+    #[cfg(not(feature = "session-test"))]
+    telemetry::snapshot()
 }
 
 #[tauri::command]
@@ -149,13 +173,30 @@ async fn open_about_link(url: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn system_request(
+    app: AppHandle,
     hardware: State<'_, Hardware>,
     request: system::Request,
 ) -> Result<Value, String> {
+    // 在检查退出标记之前登记，退出等待也覆盖尚未被线程池执行的系统请求。
+    hardware.system_pending.fetch_add(1, Ordering::AcqRel);
+    let pending = SystemOperation {
+        pending: hardware.system_pending.clone(),
+        app,
+    };
+    if hardware.closing.load(Ordering::Acquire) {
+        return Err("硬件助手正在退出".into());
+    }
     let system = hardware.system.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _pending = pending;
         // 跨页面操作也依次执行，每个系统设置在读回后才处理下一条。
         let _guard = system.lock().map_err(|error| error.to_string())?;
+        #[cfg(feature = "session-test")]
+        {
+            let _ = request;
+            Err("模拟会话禁止访问系统设置".into())
+        }
+        #[cfg(not(feature = "session-test"))]
         system::run(request)
     })
     .await
@@ -187,7 +228,7 @@ struct SpawnedWorker {
 
 fn spawn_worker(mode: &str, elevate: bool) -> Result<SpawnedWorker, String> {
     let executable = hardware_executable()?;
-    let mut command = if elevate {
+    let mut command = if elevate && !cfg!(feature = "session-test") {
         let mut command = Command::new(PKEXEC);
         command.arg("--disable-internal-agent").arg(&executable);
         command
@@ -325,15 +366,27 @@ fn start_authorized(
                         }
                     }
                 }
-                let _ = app.emit("hardware-event", event);
+                session::worker_event(
+                    &app,
+                    WorkerEvent {
+                        service: serde_json::from_value(event["service"].clone())
+                            .expect("controls service"),
+                        kind: if event["kind"] == "exit" {
+                            "exit"
+                        } else {
+                            "message"
+                        },
+                        data: event["data"].clone(),
+                    },
+                );
             }
         }
         let detail = worker_exit(child, errors);
         let running = worker.lock().ok().and_then(|mut slot| slot.take());
         if let Some(running) = running {
             for service in running.services {
-                let _ = app.emit(
-                    "hardware-event",
+                session::worker_event(
+                    &app,
                     WorkerEvent {
                         service,
                         kind: "exit",
@@ -346,10 +399,9 @@ fn start_authorized(
     Ok(true)
 }
 
-#[tauri::command]
 fn start_hardware(
     app: AppHandle,
-    hardware: State<'_, Hardware>,
+    hardware: &Hardware,
     service: Service,
     elevate: bool,
 ) -> Result<(), String> {
@@ -400,8 +452,8 @@ fn start_hardware(
                 }
                 continue;
             }
-            let _ = app.emit(
-                "hardware-event",
+            session::worker_event(
+                &app,
                 WorkerEvent {
                     service,
                     kind: "message",
@@ -413,8 +465,8 @@ fn start_hardware(
         if let Ok(mut slot) = worker.lock() {
             *slot = None;
         }
-        let _ = app.emit(
-            "hardware-event",
+        session::worker_event(
+            &app,
             WorkerEvent {
                 service,
                 kind: "exit",
@@ -425,12 +477,7 @@ fn start_hardware(
     Ok(())
 }
 
-#[tauri::command]
-fn send_hardware(
-    hardware: State<'_, Hardware>,
-    service: Service,
-    request: Value,
-) -> Result<(), String> {
+fn send_hardware(hardware: &Hardware, service: Service, request: Value) -> Result<(), String> {
     let action = request
         .get("action")
         .and_then(Value::as_str)
@@ -472,14 +519,26 @@ fn send_hardware(
     Err("硬件助手未连接".into())
 }
 
-#[tauri::command]
-fn stop_hardware(hardware: State<'_, Hardware>) {
-    hardware.stop_all();
+#[cfg(feature = "session-test")]
+fn command_line() -> Option<ExitCode> {
+    let argument = std::env::args_os().nth(1)?;
+    if argument == "--session-test-probe" {
+        println!("revo-panel-session-test-v1");
+        return Some(ExitCode::SUCCESS);
+    }
+    if matches!(argument.to_str(), Some("--background" | "--autostart")) {
+        return None;
+    }
+    Some(session_test::helper(&argument))
 }
 
+#[cfg(not(feature = "session-test"))]
 fn command_line() -> Option<ExitCode> {
     let mut args = std::env::args_os().skip(1);
     let argument = args.next()?;
+    if matches!(argument.to_str(), Some("--background" | "--autostart")) {
+        return None;
+    }
     if argument.to_str() == Some("--turbo-session") {
         return Some(match turbo::run() {
             Ok(()) => ExitCode::SUCCESS,
@@ -557,14 +616,19 @@ fn main() -> ExitCode {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            desktop::show_window(app);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || desktop::show_window(&handle));
         }))
         .manage(Hardware::default())
         .manage(desktop::Desktop::default())
         .setup(|app| {
+            session::install(app)?;
             if let Err(error) = desktop::install_tray(app) {
                 eprintln!("无法安装系统托盘：{error}");
             }
+            desktop::start(app);
+            #[cfg(feature = "session-test")]
+            session_test::install(app);
             Ok(())
         })
         .on_window_event(desktop::handle_window_event)
@@ -573,17 +637,26 @@ fn main() -> ExitCode {
             device_catalog,
             open_about_link,
             system_request,
-            start_hardware,
-            send_hardware,
-            stop_hardware,
+            session::session_snapshot,
+            session::session_attach,
+            session::session_action,
+            desktop::display_active,
             desktop::system_language,
-            desktop::set_language,
-            desktop::desktop_ready,
-            desktop::finish_exit
+            desktop::set_language
         ])
         .build(tauri::generate_context!())
         .expect("无法初始化 RevoPanel")
         .run(|app, event| {
+            if let RunEvent::ExitRequested {
+                code: None, api, ..
+            } = &event
+            {
+                // 销毁最后一个 WebView 仍保留托盘及硬件会话。
+                api.prevent_exit();
+                if !desktop::can_stay_in_tray(app) {
+                    desktop::request_exit(app);
+                }
+            }
             if let RunEvent::Exit = event {
                 let hardware = app.state::<Hardware>();
                 hardware.stop_all();

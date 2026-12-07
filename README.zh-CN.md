@@ -50,6 +50,10 @@ RevoPanel 是面向机械革命笔记本的 Linux 桌面控制台。首台验证
 
 KDE 功能使用 KScreen 和 KWin。水冷箱连接依赖 BlueZ。电池供电时的睿频限制会记住上次选择，灯光和睿频控制在同一次运行中共用一次系统授权。
 
+登录自启动可使用 `revo-panel --background`（也接受 `--autostart`）；旧 KDE `app-RevoPanel@autostart.service` 启动方式也会自动识别。后台启动先建立托盘，打开控制台时才创建界面；托盘不可用时自动打开窗口。隐藏、点 × 或最小化后暂停展示采样，连续不可见 30 秒后释放 WebView。再次打开立即刷新，水冷发现、重连和已启用的睿频策略持续在 Rust 会话中运行。
+
+硬件偏好首次打开新版界面时从原 localStorage 迁移到应用配置目录的 `hardware-preferences-v1.json`，旧存储保留，之后以 Rust 配置为准。首次升级后只启动托盘、尚未打开过界面时，不会猜测旧偏好或自动恢复灯控和睿频控制。机身灯只显示上次确认发送的设置，不会在重建窗口时重发；语言和外观仍使用原存储。真正退出时才排空请求并关闭助手、恢复睿频。
+
 ## 源码构建
 
 安装 [Tauri Linux 构建依赖](https://v2.tauri.app/start/prerequisites/#linux)、Rust、Node.js 和 pnpm。
@@ -60,6 +64,8 @@ pnpm tauri dev
 ```
 
 `pnpm dev` 可在浏览器中查看使用演示数据的界面。运行 `revo-panel --help` 可查看命令行诊断选项。
+
+生命周期检查：`pnpm test`、`cargo test --manifest-path src-tauri/Cargo.toml --locked`。隔离 GUI 验证先运行 `pnpm build`，再用 `cargo build --manifest-path src-tauri/Cargo.toml --features custom-protocol,session-test --locked` 构建专用模拟程序，运行 `python3 tests/lifecycle.py src-tauri/target/debug/revo-panel`。测试使用独立 D-Bus 和临时配置目录，在当前 X11/XWayland 显示器上操作自己的窗口，记录进程树 PSS/SwapPss；专用构建禁止真实硬件、系统设置和 pkexec，不能用于日常使用或发布。实机蓝牙、授权取消与长时间运行仍需另验。
 
 ## GitHub 发布与 AUR
 

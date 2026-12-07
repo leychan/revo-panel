@@ -6,17 +6,50 @@ use std::{
         Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    App, AppHandle, Emitter, Manager, State, Window, WindowEvent,
+    App, AppHandle, Emitter, Manager, State, WebviewWindowBuilder, Window, WindowEvent,
 };
 
 const MAIN_WINDOW: &str = "main";
 const TRAY_ID: &str = "revo-panel";
-const EXIT_EVENT: &str = "desktop-exit";
+const RELEASE_AFTER: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct DisplayState {
+    revision: u64,
+    active: bool,
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    display: DisplayState,
+    hidden_since: Option<Instant>,
+}
+
+impl Lifecycle {
+    fn update(&mut self, active: bool, now: Instant) -> Option<DisplayState> {
+        if self.display.active == active {
+            return None;
+        }
+        self.display = DisplayState {
+            revision: self.display.revision + 1,
+            active,
+        };
+        self.hidden_since = if active { None } else { Some(now) };
+        Some(self.display)
+    }
+
+    fn should_release(&self, now: Instant) -> bool {
+        !self.display.active
+            && self
+                .hidden_since
+                .is_some_and(|since| now.duration_since(since) >= RELEASE_AFTER)
+    }
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 pub enum Language {
@@ -79,9 +112,10 @@ struct TrayMenu {
 
 #[derive(Default)]
 pub struct Desktop {
-    ready: AtomicBool,
     exiting: AtomicBool,
+    tray_available: AtomicBool,
     tray: Mutex<Option<TrayMenu>>,
+    lifecycle: Mutex<Lifecycle>,
 }
 
 pub fn install_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
@@ -109,9 +143,7 @@ pub fn install_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
             "tray-show" => show_window(app),
             "tray-hide" => {
                 if tray_is_available(app) {
-                    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-                        let _ = window.hide();
-                    }
+                    hide_window(app);
                 }
             }
             "tray-exit" => request_exit(app),
@@ -125,6 +157,9 @@ pub fn install_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         builder.temp_dir_path(directory)
     };
     builder.build(app)?;
+    app.state::<Desktop>()
+        .tray_available
+        .store(tray_host_registered(), Ordering::Release);
     *app.state::<Desktop>()
         .tray
         .lock()
@@ -141,6 +176,9 @@ pub fn install_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
     thread::spawn(move || {
         let desktop = app.state::<Desktop>();
         while !desktop.exiting.load(Ordering::Acquire) {
+            desktop
+                .tray_available
+                .store(tray_host_registered(), Ordering::Release);
             let current = Some(nvidia_runtime_status());
             if let Ok(mut tray) = desktop.tray.lock() {
                 if let Some(tray) = tray.as_mut() {
@@ -186,35 +224,135 @@ pub fn show_window(app: &AppHandle) {
     if app.state::<Desktop>().exiting.load(Ordering::Acquire) {
         return;
     }
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-        // GTK 在隐藏和图标化时使用不同的状态，只恢复真正最小化的窗口。
-        if window.is_minimized().unwrap_or(false) {
-            let _ = window.unminimize();
+    let window = app.get_webview_window(MAIN_WINDOW).map(Ok).unwrap_or_else(|| {
+        // 配置保留窗口尺寸和安全策略，但只在用户打开时建立 WebView。
+        let builder = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
+        #[cfg(feature = "session-test")]
+        let builder = if std::env::var("REVO_PANEL_TEST_SEED").as_deref() == Ok("1") {
+            builder.initialization_script("if (localStorage.getItem('revo-panel.turbo-on-battery.v1') === null) { localStorage.setItem('revo-panel.turbo-on-battery.v1', 'true'); localStorage.setItem('revo-panel.chassis-last-sent.v1', JSON.stringify({front:{name:'static',brightness:42,speed:5,direction:1,color:'#32D4FF'}})); }")
+        } else { builder };
+        builder.build()
+    });
+    match window {
+        Ok(window) => {
+            // GTK 在隐藏和图标化时使用不同的状态，只恢复真正最小化的窗口。
+            if window.is_minimized().unwrap_or(false) {
+                let _ = window.unminimize();
+            }
+            let _ = window.show();
+            let _ = window.set_focus();
+            update_display(app, true);
         }
-        let _ = window.show();
-        let _ = window.set_focus();
+        Err(error) => eprintln!("无法打开控制台：{error}"),
     }
+}
+
+fn update_display(app: &AppHandle, active: bool) {
+    let changed = app
+        .state::<Desktop>()
+        .lifecycle
+        .lock()
+        .unwrap()
+        .update(active, Instant::now());
+    if let Some(display) = changed {
+        let _ = app.emit("display-active", display);
+    }
+}
+
+pub(crate) fn hide_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        if window.hide().is_ok() {
+            update_display(app, false);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn display_active(app: AppHandle) -> DisplayState {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        update_display(
+            &app,
+            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false),
+        );
+    }
+    app.state::<Desktop>().lifecycle.lock().unwrap().display
+}
+
+pub fn start(app: &App) {
+    let background = std::env::args().any(|arg| matches!(arg.as_str(), "--background" | "--autostart"))
+        || std::env::var_os("DESKTOP_AUTOSTART_ID").is_some()
+        || std::env::var_os("XDG_AUTOSTART_ID").is_some()
+        // 兼容旧 KDE 自启动项 Exec=revo-panel，由 systemd 代启动时可能不带参数。
+        || std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|group| group.contains("app-RevoPanel@autostart.service"));
+    if !background {
+        show_window(app.handle());
+    }
+    let app = app.handle().clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(500));
+        if app.state::<Desktop>().exiting.load(Ordering::Acquire) {
+            break;
+        }
+        let handle = app.clone();
+        // 显示、销毁与再次启动都在 GTK 主线程执行，过期的计时任务不能销毁新窗口。
+        let _ = app.run_on_main_thread(move || {
+            if handle.state::<Desktop>().exiting.load(Ordering::Acquire) {
+                return;
+            }
+            let tray = handle
+                .state::<Desktop>()
+                .tray_available
+                .load(Ordering::Acquire);
+            if let Some(window) = handle.get_webview_window(MAIN_WINDOW) {
+                let visible = window.is_visible().unwrap_or(false);
+                let active = visible && !window.is_minimized().unwrap_or(false);
+                update_display(&handle, active);
+                if !visible && !tray {
+                    show_window(&handle);
+                } else if tray
+                    && handle
+                        .state::<Desktop>()
+                        .lifecycle
+                        .lock()
+                        .unwrap()
+                        .should_release(Instant::now())
+                {
+                    if let Err(error) = window.destroy() {
+                        eprintln!("无法释放隐藏窗口：{error}");
+                    }
+                }
+            } else if !tray {
+                // 无宿主或宿主退出后必须提供可见入口，不能留下无法打开的后台进程。
+                show_window(&handle);
+            }
+        });
+    });
 }
 
 #[cfg(target_os = "linux")]
 fn tray_host_registered() -> bool {
-    use dbus::blocking::{stdintf::org_freedesktop_dbus::Properties, Connection};
+    #[cfg(feature = "session-test")]
+    return std::env::var("REVO_PANEL_TEST_TRAY").as_deref() == Ok("1");
+    #[cfg(not(feature = "session-test"))]
+    {
+        use dbus::blocking::{stdintf::org_freedesktop_dbus::Properties, Connection};
 
-    let Ok(connection) = Connection::new_session() else {
-        return false;
-    };
-    // 托盘对象可以在没有宿主的桌面上创建，关闭前仍要确认能从托盘恢复窗口。
-    connection
-        .with_proxy(
-            "org.kde.StatusNotifierWatcher",
-            "/StatusNotifierWatcher",
-            Duration::from_millis(300),
-        )
-        .get(
-            "org.kde.StatusNotifierWatcher",
-            "IsStatusNotifierHostRegistered",
-        )
-        .unwrap_or(false)
+        let Ok(connection) = Connection::new_session() else {
+            return false;
+        };
+        // 托盘对象可以在没有宿主的桌面上创建，关闭前仍要确认能从托盘恢复窗口。
+        connection
+            .with_proxy(
+                "org.kde.StatusNotifierWatcher",
+                "/StatusNotifierWatcher",
+                Duration::from_millis(300),
+            )
+            .get(
+                "org.kde.StatusNotifierWatcher",
+                "IsStatusNotifierHostRegistered",
+            )
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -224,6 +362,10 @@ fn tray_host_registered() -> bool {
 
 fn tray_is_available(app: &AppHandle) -> bool {
     app.tray_by_id(TRAY_ID).is_some() && tray_host_registered()
+}
+
+pub fn can_stay_in_tray(app: &AppHandle) -> bool {
+    app.state::<Desktop>().exiting.load(Ordering::Acquire) || tray_is_available(app)
 }
 
 pub fn handle_window_event(window: &Window, event: &WindowEvent) {
@@ -238,36 +380,45 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
         }
         if !tray_is_available(app) || window.hide().is_err() {
             request_exit(app);
+        } else {
+            update_display(app, false);
         }
+    } else if matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(_)) {
+        update_display(
+            window.app_handle(),
+            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false),
+        );
     }
 }
 
-fn request_exit(app: &AppHandle) {
+pub fn request_exit(app: &AppHandle) {
     let desktop = app.state::<Desktop>();
     if desktop.exiting.swap(true, Ordering::AcqRel) {
         return;
     }
-    if !desktop.ready.load(Ordering::Acquire) || app.emit_to(MAIN_WINDOW, EXIT_EVENT, ()).is_err() {
-        app.exit(0);
-        return;
-    }
-
-    // 优先让界面发送最后的设置，渲染进程失去响应时仍能退出。
-    let app = app.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(30));
-        app.exit(0);
-    });
+    app.state::<crate::Hardware>()
+        .closing
+        .store(true, Ordering::Release);
+    crate::session::shutdown(app);
 }
 
-#[tauri::command]
-pub fn desktop_ready(desktop: State<'_, Desktop>) {
-    desktop.ready.store(true, Ordering::Release);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[tauri::command]
-pub fn finish_exit(app: AppHandle, desktop: State<'_, Desktop>) {
-    if desktop.exiting.load(Ordering::Acquire) {
-        app.exit(0);
+    #[test]
+    fn reopening_invalidates_hidden_release_and_old_display_versions() {
+        let now = Instant::now();
+        let mut lifecycle = Lifecycle::default();
+        assert!(!lifecycle.should_release(now + RELEASE_AFTER));
+        assert!(lifecycle.update(true, now).unwrap().active);
+        let hidden = lifecycle.update(false, now).unwrap();
+        assert!(!lifecycle.should_release(now + RELEASE_AFTER - Duration::from_millis(1)));
+        assert!(lifecycle.should_release(now + RELEASE_AFTER));
+        let shown = lifecycle.update(true, now + RELEASE_AFTER).unwrap();
+        assert!(shown.revision > hidden.revision);
+        assert!(!lifecycle.should_release(now + RELEASE_AFTER * 2));
+        lifecycle.update(false, now + RELEASE_AFTER * 2);
+        assert!(!lifecycle.should_release(now + RELEASE_AFTER * 2));
     }
 }
